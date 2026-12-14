@@ -683,8 +683,24 @@ class App(tk.Tk):
         self.board_combo.config(state="disabled" if locked else "normal")
         self.refresh_boards_btn.config(state="disabled" if locked else "normal")
 
+    def _boards_to_flash(self):
+        """The selected boards as they are right now, not as of the last
+        Refresh: the dropdown is locked while connected, so its entries can
+        be stale (e.g. a board whose drive hadn't been identified yet when
+        it was listed). "All" means every DAPLink attached right now."""
+        selected = self._selected_boards()
+        try:
+            current = [b for b in list_boards() if b.serial]
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            self._log(f"Could not re-scan boards, using the last list: {exc}")
+            return selected
+        if self.boards.get(self.board_var.get()) is ALL_BOARDS:
+            return current
+        by_key = {b.key: b for b in current}
+        return [by_key.get(b.key, b) for b in selected]
+
     def _on_build_flash(self):
-        boards = self._selected_boards()
+        boards = self._boards_to_flash()
         targets = [b.flash for b in boards if b.flash is not None]
         if not targets:
             self._log("Select a DAPLink board with a flash drive in Board first "

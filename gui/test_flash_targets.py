@@ -109,6 +109,30 @@ class FlashTargetTests(unittest.TestCase):
         ), patch.object(main.list_ports, "comports", return_value=ports):
             self.assertEqual(main.list_boards(), [main.Board(uid, "COM3", drive)])
 
+    def test_build_flash_uses_current_boards_not_stale_dropdown(self):
+        # Board B was listed before its drive was identified ("no flash
+        # drive"); the dropdown is locked while connected, so Build & Flash
+        # must re-scan instead of skipping B.
+        drive_a = main.FlashTarget("/dev/sda", "aaaa")
+        drive_b = main.FlashTarget("/dev/sdb", "bbbb")
+        stale_b = main.Board("bbbb", "/dev/ttyACM1", None)
+        fresh = [main.Board("aaaa", "/dev/ttyACM0", drive_a),
+                 main.Board("bbbb", "/dev/ttyACM1", drive_b)]
+        for choice, boards in (
+            ("All DAPLink boards (2)", {"All DAPLink boards (2)": main.ALL_BOARDS,
+                                        fresh[0].label: fresh[0], stale_b.label: stale_b}),
+            (stale_b.label, {stale_b.label: stale_b}),
+        ):
+            with self.subTest(choice=choice):
+                app = SimpleNamespace(
+                    _log=Mock(), boards=boards,
+                    board_var=SimpleNamespace(get=lambda c=choice: c))
+                app._selected_boards = lambda a=app: main.App._selected_boards(a)
+                with patch.object(main, "list_boards", return_value=fresh):
+                    flashed = [b.flash for b in main.App._boards_to_flash(app)]
+                expected = [drive_a, drive_b] if choice.startswith("All") else [drive_b]
+                self.assertEqual(flashed, expected)
+
     def test_wrong_mounted_board_rejected_before_copy_or_reset(self):
         app = SimpleNamespace(_log=Mock())
         target = main.FlashTarget("/dev/sda", "aaaa", "/media/board")
