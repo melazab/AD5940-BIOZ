@@ -63,7 +63,7 @@ def find_hidraw(unique_id):
         usb_device = (node / "device").resolve().parent.parent
         serial_file = usb_device / "serial"
         try:
-            if serial_file.read_text().strip() == unique_id:
+            if serial_file.read_text().strip().lower() == unique_id.lower():
                 return f"/dev/{node.name}"
         except OSError:
             continue

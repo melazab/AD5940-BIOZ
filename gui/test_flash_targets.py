@@ -96,6 +96,19 @@ class FlashTargetTests(unittest.TestCase):
                 main.Board("", "/dev/ttyUSB0", None),
             ])
 
+    def test_windows_uppercase_port_id_pairs_with_lowercase_drive_id(self):
+        # Seen on Windows: pyserial reports the COM port's ID uppercase,
+        # DETAILS.TXT has it lowercase -- each board must still be one entry.
+        uid = "0600000054164e45000f600706ee0027b4a1000197969900"
+        ports = [SimpleNamespace(device="COM3", vid=0x0D28, serial_number=uid.upper())]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "DETAILS.TXT").write_text(f"Unique ID: {uid}\n")
+            drive = main.FlashTarget("F:\\", main.read_daplink_serial(tmp), tmp)
+        with patch.object(main.sys, "platform", "win32"), patch.object(
+            main, "list_flash_targets", return_value=[drive]
+        ), patch.object(main.list_ports, "comports", return_value=ports):
+            self.assertEqual(main.list_boards(), [main.Board(uid, "COM3", drive)])
+
     def test_wrong_mounted_board_rejected_before_copy_or_reset(self):
         app = SimpleNamespace(_log=Mock())
         target = main.FlashTarget("/dev/sda", "aaaa", "/media/board")

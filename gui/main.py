@@ -88,6 +88,13 @@ class FlashTarget:
         return f"{self.device} — {self.serial or 'unknown serial'}"
 
 
+def normalize_uid(value):
+    """DAPLink unique IDs are hex, but sources disagree on case: DETAILS.TXT
+    and Linux report lowercase, while pyserial on Windows reports the COM
+    port's ID uppercase (from the PnP device ID). Compare them lowercase."""
+    return (value or "").strip().lower()
+
+
 def read_daplink_serial(mount):
     """DAPLink exposes its USB unique ID in DETAILS.TXT."""
     try:
@@ -95,7 +102,7 @@ def read_daplink_serial(mount):
     except OSError:
         return ""
     match = re.search(r"^Unique ID:\s*([0-9a-fA-F]+)\s*$", details, re.MULTILINE)
-    return match.group(1) if match else ""
+    return normalize_uid(match.group(1)) if match else ""
 
 
 def list_flash_targets():
@@ -126,7 +133,7 @@ def list_flash_targets():
 
     def visit(devices, parent_serial=""):
         for device in devices:
-            serial_number = (device.get("serial") or parent_serial).strip()
+            serial_number = normalize_uid(device.get("serial") or parent_serial)
             if device.get("label") == "DAPLINK":
                 targets.append(FlashTarget(
                     device["name"], serial_number, device.get("mountpoint") or ""
@@ -236,7 +243,7 @@ def list_boards():
     ports_by_serial = {}
     other_ports = []
     for p in list_ports.comports():
-        serial_number = (p.serial_number or "").strip()
+        serial_number = normalize_uid(p.serial_number)
         if p.vid == DAPLINK_USB_VID and serial_number:
             ports_by_serial.setdefault(serial_number, p.device)
         elif p.vid is not None or sys.platform == "win32":
