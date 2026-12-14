@@ -87,10 +87,19 @@ already-open shells/GUIs won't see it until restarted.
 ### Reset after flashing
 
 The GUI copies the binary using Python and flushes it with `fsync` on both
-Linux and Windows, then invokes OpenOCD to reset and run the selected board.
-Install OpenOCD for this automatic reset. If it is missing or reset fails,
-press the selected board's reset button after the copy completes. DAPLink's
-mass-storage write does not reliably start the new image by itself.
+Linux and Windows, then resets the selected board so it starts the new
+image. DAPLink's mass-storage write does not reliably start the new image by
+itself. If the reset fails, press the selected board's reset button after the
+copy completes.
+
+On Linux the GUI resets the board itself over SWD through that board's
+DAPLink HID interface (`gui/daplink_reset.py`), with no OpenOCD involved:
+Ubuntu's OpenOCD 0.12.0 aborts with `buffer overflow detected` whenever it is
+told which probe to use (`adapter serial`), and it ignores
+`adapter usb location` for these HID-only probes. So with several boards
+connected it cannot reset a specific one. Your user needs read/write access
+to the probe's `/dev/hidraw*` node (logged-in desktop users normally get it).
+On Windows the GUI still runs OpenOCD for the reset, so install it there.
 
 Command-line `make flash` only copies and syncs the binary; reset the board
 manually afterward. See [blink-led's flashing notes](blink-led/README.md#flash).
@@ -117,9 +126,9 @@ policy prevents activation.
 
 1. Attach the shield and the appropriate 2-wire or 4-wire test connection,
    then connect the ADICUP3029's DAPLink USB port to the computer.
-2. Select a firmware and its **Flash target**, then click **Build && Flash**.
-   Wait for the copy and reset to finish.
-3. Select that board's **Serial port** and click **Connect**. Keep the firmware
+2. Select the board in **Board**, select a firmware, then click
+   **Build && Flash**. Wait for the copy and reset to finish.
+3. Click **Connect** to open that same board's serial port. Keep the firmware
    dropdown matched to the installed image so the correct controls appear.
 4. For a 2-wire measurement, connect a known short and capture **Zero** first
    (set the frequency for time-series firmware). Wait for calibration to
@@ -168,9 +177,19 @@ tool against it instead of using `gui/`.
 | `time-series-bioz-2wire` | Set by `start <Hz>` | 5,000 Hz; actual output is slower | [`TimeSeriesStructInit()`](time-series-bioz-2wire/main.c) |
 
 Trigger rate is not a guarantee of sample throughput. The 2-wire time-series
-source records approximately 327 samples/s at 10 kHz excitation and 48.8
-samples/s at 1 kHz, with frequency-dependent DFT/filter settings. These are
-previous hardware observations, not a specification for every setup. See
+firmware's rate depends on the excitation frequency through its DFT/filter
+settings. Measured on two ADICUP3029 boards with F+/F- shorted (samples/s):
+
+| Excitation | 200 Hz | 1 kHz | 5 kHz | 10 kHz | 15–19.999 kHz | 20–200 kHz |
+|---|---|---|---|---|---|---|
+| Samples/s | 12 | 48 | 180 | 330–337 | 561–599 | 24 |
+
+Below 15 kHz the rate rises with frequency, because the DFT only needs to
+cover 8 excitation cycles. Between 15 and 20 kHz it levels off at a fixed
+per-sample overhead. From 20 kHz up, `AD5940_GetFreqParameters()`
+(`ad5940lib/ad5940.c`) always uses an 8192-point DFT, so the rate drops to
+about 24 samples/s at any frequency. The GUI therefore defaults to 15 kHz.
+These are hardware observations, not a specification for every setup. See
 [its sampling notes](time-series-bioz-2wire/README.md#sample-rate-and-dft-settings).
 
 Zero baselines are stored in MCU RAM and are lost on board reset or power
@@ -253,18 +272,32 @@ are decoded; they are not device acquisition timestamps. Each firmware's
 specific controls (plain `start`/`zero` for the sweep firmwares, `start <Hz>`/`stop`/`zero <Hz>` for the time-series ones)
 are shown/hidden based on the firmware selected.
 
-With multiple evaluation boards connected, choose a board in **Flash target**
-(device path/drive letter and unique USB serial), choose the firmware, then
-click **Build && Flash**. Select the other board and repeat to flash it next.
-The dropdown rescans when opened; **Refresh targets** also rescans after plugging
-or unplugging boards. When multiple boards are detected, you must select one.
-The GUI checks the selected board's identity before writing and passes its
-serial number to OpenOCD so the same board is reset. A disconnected board
-causes the operation to stop instead of switching to another board.
+Each **Board** entry is one DAPLink, matched by its unique USB ID. It shows
+that board's serial port, its flash drive (device path or drive letter) and
+the ID, so **Connect**, **Build && Flash** and the reset all act on the same
+board. The dropdown rescans when opened; **Refresh** also rescans after
+plugging or unplugging boards. When more than one board is detected, you must
+select one. The GUI checks the selected board's identity before writing and
+resets only that board. A disconnected board causes the operation to stop
+instead of switching to another board. The dropdown is locked while connected
+or flashing: disconnect to switch boards.
 
-**Serial port** independently selects the UART connection used for measurement;
-it does not select the flash target. Disconnect before choosing another UART
-port and connecting to it.
+Other USB serial ports are listed as connect-only entries. To use a port that
+isn't listed, type its path (for example `/dev/ttyS0` or `COM3`) into
+**Board** and click **Connect**.
+
+With two or more DAPLink boards connected, **Board** also offers
+**All DAPLink boards (N)**:
+
+- **Build && Flash** builds once, then flashes and resets each board in turn.
+  A board that fails doesn't stop the others; the log names the ones that
+  failed.
+- **Connect** opens every board's serial port. **Start Continuous**, **Stop**
+  and **Zero** go to all of them at the same frequency.
+- **Plot:** each board gets its own color, named by its port in the legend.
+  Every board's time axis starts at the first sample from any board, so the
+  traces line up.
+- **Log:** lines are prefixed with the board's port, for example `[ttyACM0]`.
 
 ### Plot history and CSV recording
 
@@ -274,14 +307,17 @@ depends on the actual sample rate; a larger window cannot restore samples
 that have left that buffer.
 
 After connecting, click **Start Recording**, choose a CSV path, and start the
-measurement. Recording saves incoming measurement rows from that moment;
+measurement. With several boards connected, each gets its own file named after
+its port: choosing `run.csv` writes `run-ttyACM0.csv`, `run-ttyACM1.csv`, and
+so on. Recording saves incoming measurement rows from that moment;
 it does not export earlier plot history. Click **Stop Recording** to close
 the file. The file is independent of the plot's history limit, and recording
 can span multiple runs. **Stop** stops acquisition but does not itself stop
 recording.
 
 CSV columns are `kind`, `sample_num`, `freq_hz`, `time_s`, `real_ohm`,
-`imag_ohm`, `mag_ohm`, `phase_deg`, and `calibrated`. Time-series rows use
+`imag_ohm`, `mag_ohm`, `phase_deg`, `calibrated`, and `board` (the DAPLink
+unique ID, or the port path for a non-DAPLink port). Time-series rows use
 `kind=sample`; `sample_num` and `time_s` restart for each new run. `calibrated`
 is the frame's baseline flag (always 1 for 4-wire time-series). Sweep rows
 use `kind=sweep` and leave `sample_num`, `time_s`, and `calibrated` blank.

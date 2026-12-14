@@ -61,14 +61,40 @@ class FlashTargetTests(unittest.TestCase):
                     main, "list_flash_targets", return_value=targets
                 ), patch.object(main.subprocess, "run", return_value=SimpleNamespace(
                     stdout="", stderr="", returncode=0
-                )) as run:
-                    main.App._build_flash_worker_inner(app, firmware.name, targets[selected_index])
+                )), patch.object(main, "reset_board", return_value=(True, "")) as reset:
+                    main.App._build_flash_worker_inner(app, firmware.name, [targets[selected_index]])
                 selected = targets[selected_index]
                 self.assertEqual((Path(selected.mount) / binary).read_bytes(), b"firmware")
                 self.assertFalse((Path(targets[1 - selected_index].mount) / binary).exists())
-                reset = run.call_args_list[-1].args[0]
-                self.assertIn(f"adapter serial {selected.serial}", reset)
-                self.assertLess(reset.index(f"adapter serial {selected.serial}"), reset.index("init"))
+                reset.assert_called_once_with(selected.serial, firmware)
+
+    def test_openocd_reset_names_probe_before_init(self):
+        with patch.object(main.sys, "platform", "win32"), patch.object(
+            main.subprocess, "run", return_value=SimpleNamespace(stdout="", stderr="", returncode=0)
+        ) as run:
+            self.assertEqual(main.reset_board("aaaa", Path("fw")), (True, ""))
+        command = run.call_args.args[0]
+        self.assertLess(command.index("adapter serial aaaa"), command.index("init"))
+
+    def test_boards_pair_port_and_drive_by_unique_id(self):
+        ports = [
+            SimpleNamespace(device="/dev/ttyACM1", vid=0x0D28, serial_number="bbbb"),
+            SimpleNamespace(device="/dev/ttyACM0", vid=0x0D28, serial_number="aaaa"),
+            SimpleNamespace(device="/dev/ttyUSB0", vid=0x0403, serial_number="ftdi"),
+            SimpleNamespace(device="/dev/ttyACM2", vid=0x0D28, serial_number="cccc"),
+            SimpleNamespace(device="/dev/ttyS0", vid=None, serial_number=None),
+        ]
+        drives = [main.FlashTarget("/dev/sda", "bbbb", "/media/b"),
+                  main.FlashTarget("/dev/sdb", "aaaa")]
+        with patch.object(main.sys, "platform", "linux"), patch.object(
+            main, "list_flash_targets", return_value=drives
+        ), patch.object(main.list_ports, "comports", return_value=ports):
+            self.assertEqual(main.list_boards(), [
+                main.Board("aaaa", "/dev/ttyACM0", drives[1]),
+                main.Board("bbbb", "/dev/ttyACM1", drives[0]),
+                main.Board("cccc", "/dev/ttyACM2", None),
+                main.Board("", "/dev/ttyUSB0", None),
+            ])
 
     def test_wrong_mounted_board_rejected_before_copy_or_reset(self):
         app = SimpleNamespace(_log=Mock())
@@ -78,8 +104,55 @@ class FlashTargetTests(unittest.TestCase):
         ), patch.object(main.subprocess, "run", return_value=SimpleNamespace(
             stdout="", stderr="", returncode=0
         )) as run, self.assertRaises(ValueError):
-            main.App._build_flash_worker_inner(app, "measure-2wire-bioz", target)
+            main.App._build_flash_worker_inner(app, "measure-2wire-bioz", [target])
         self.assertEqual(run.call_count, 1)  # make only
+
+    def _two_boards(self, root):
+        firmware = root / "measure-2wire-bioz"
+        firmware.mkdir()
+        (firmware / "measure_2wire_bioz.bin").write_bytes(b"firmware")
+        targets = []
+        for serial in ("aaaa", "bbbb"):
+            mount = root / serial
+            mount.mkdir()
+            (mount / "DETAILS.TXT").write_text(f"Unique ID: {serial}\n")
+            targets.append(main.FlashTarget(f"/dev/{serial}", serial, str(mount)))
+        return firmware, targets
+
+    def test_all_boards_built_once_flashed_and_reset_each(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            firmware, targets = self._two_boards(root)
+            app = SimpleNamespace(_log=Mock())
+            with patch.object(main, "PROJECT_ROOT", root), patch.object(
+                main, "list_flash_targets", return_value=targets
+            ), patch.object(main.subprocess, "run", return_value=SimpleNamespace(
+                stdout="", stderr="", returncode=0
+            )) as run, patch.object(main, "reset_board", return_value=(True, "")) as reset:
+                main.App._build_flash_worker_inner(app, firmware.name, targets)
+            self.assertEqual(run.call_count, 1)  # one make for both boards
+            for target in targets:
+                self.assertEqual(
+                    (Path(target.mount) / "measure_2wire_bioz.bin").read_bytes(), b"firmware")
+            self.assertEqual([c.args[0] for c in reset.call_args_list], ["aaaa", "bbbb"])
+
+    def test_one_failing_board_does_not_stop_the_other(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            firmware, targets = self._two_boards(root)
+            (Path(targets[0].mount) / "DETAILS.TXT").write_text("Unique ID: zzzz\n")
+            app = SimpleNamespace(_log=Mock())
+            with patch.object(main, "PROJECT_ROOT", root), patch.object(
+                main, "list_flash_targets", return_value=targets
+            ), patch.object(main.subprocess, "run", return_value=SimpleNamespace(
+                stdout="", stderr="", returncode=0
+            )), patch.object(main, "reset_board", return_value=(True, "")) as reset, \
+                    self.assertRaises(ValueError) as caught:
+                main.App._build_flash_worker_inner(app, firmware.name, targets)
+            self.assertIn("/dev/aaaa", str(caught.exception))
+            self.assertFalse((Path(targets[0].mount) / "measure_2wire_bioz.bin").exists())
+            self.assertTrue((Path(targets[1].mount) / "measure_2wire_bioz.bin").exists())
+            reset.assert_called_once_with("bbbb", firmware)
 
 
 if __name__ == "__main__":

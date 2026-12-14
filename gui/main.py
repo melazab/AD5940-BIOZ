@@ -2,7 +2,8 @@
 """Build/flash/run the AD5940-BIOZ example firmwares and plot impedance data.
 
 Talks to the board the same way we've been doing by hand all session:
-'make' + copy the .bin to the DAPLink mass-storage mount + an OpenOCD reset,
+'make' + copy the .bin to the DAPLink mass-storage mount + an SWD reset
+through that same probe (see daplink_reset.py),
 then 'zero'/'start' (sweep firmwares), 'start <Hz>'/'stop' (time-series-bioz),
 or 'zero <Hz>'/'start <Hz>'/'stop' (time-series-bioz-2wire, whose 'zero <Hz>'
 captures an RLIMIT/isolation-cap offset baseline instead of a sweep-point
@@ -146,27 +147,146 @@ def resolve_flash_target(selected):
     return matches[0]
 
 
-def list_serial_ports():
-    """Sorted device names (e.g. ['COM3'] on Windows, ['/dev/ttyACM0'] on
-    Linux) of currently connected serial ports, via pyserial's own
-    cross-platform enumeration."""
-    return sorted(p.device for p in list_ports.comports())
+def flash_board(log, project_dir, bin_path, selected):
+    """Copy bin_path to one DAPLink's drive (mounting it first if needed),
+    verify the drive is that probe, then reset only that board. Returns
+    True once reset; False if the copy worked but the reset didn't. Raises
+    on anything that stops the copy."""
+    selected = resolve_flash_target(selected)
+    if not selected.mount and sys.platform != "win32":
+        log(f"Mounting {selected.device} ...")
+        r = subprocess.run(
+            ["udisksctl", "mount", "-b", selected.device],
+            capture_output=True, text=True, check=True,
+        )
+        log(r.stdout + r.stderr)
+        selected = resolve_flash_target(selected)
+    mount = selected.mount
+    if not mount:
+        raise ValueError("Could not determine the selected board's DAPLink mount point.")
+    # Confirm the mounted filesystem belongs to the chosen probe before
+    # writing, including when USB device paths changed during the build.
+    if read_daplink_serial(mount) != selected.serial:
+        raise ValueError("Mounted DAPLink unique ID does not match the selected board.")
+
+    dest_path = Path(mount) / bin_path.name
+    log(f"Copying {bin_path.name} to {mount} ...")
+    # Write + explicit fsync instead of shelling out to cp/sync (the
+    # latter doesn't exist on Windows) -- a plain copy can return before
+    # the data actually leaves the OS cache over USB, in which case
+    # DAPLink never sees a complete file and silently keeps running
+    # whatever was flashed before. fsync forces it out for real, on
+    # both platforms.
+    with open(bin_path, "rb") as fsrc, open(dest_path, "wb") as fdst:
+        fdst.write(fsrc.read())
+        fdst.flush()
+        os.fsync(fdst.fileno())
+
+    log("Resetting target ...")
+    ok, output = reset_board(selected.serial, project_dir)
+    if output.strip():
+        log(output.strip())
+    if not ok:
+        log("Firmware copied, but reset failed. Press reset on the selected board.")
+        return False
+    log(f"=== Flash complete: {selected.label} ===")
+    return True
 
 
 # ARM/Mbed's registered USB vendor ID -- what the ADICUP3029's DAPLink CDC
-# UART enumerates under. Used to pick a sane default port: alphabetically-
-# first isn't good enough on a machine with other serial hardware attached
-# (seen in the wild: an unrelated lab instrument claiming the lower COM#).
-DAPLINK_HWID_MARKER = "VID:PID=0D28"
+# UART enumerates under, with the probe's unique ID as its USB serial number
+# (the same ID DETAILS.TXT/lsblk report for its mass-storage drive).
+DAPLINK_USB_VID = 0x0D28
+
+# Board-dropdown entry meaning "every DAPLink board": Connect, Build & Flash
+# and the run controls then act on all of them.
+ALL_BOARDS = "all-boards"
 
 
-def find_daplink_serial_port():
-    """Returns the DAPLink board's own serial device name, or None if no
-    port matches the expected vendor ID."""
+@dataclass(frozen=True)
+class Board:
+    """One entry of the Board dropdown: a DAPLink probe (serial = its unique
+    ID) with whichever of its serial port and flash drive are present, or a
+    plain non-DAPLink serial port (serial == ""), which can only be
+    connected to, never flashed or reset."""
+    serial: str
+    port: str = ""
+    flash: "FlashTarget | None" = None
+
+    @property
+    def key(self):
+        return self.serial or self.port
+
+    @property
+    def label(self):
+        if not self.serial:
+            return f"{self.port} (not a DAPLink board: serial only)"
+        port = self.port or "no serial port"
+        drive = self.flash.device if self.flash else "no flash drive"
+        return f"{port} · {drive} — {self.serial}"
+
+
+def list_boards():
+    """Pair each DAPLink's serial port with its flash drive by unique ID, so
+    the GUI can't flash one board while listening to another."""
+    flash_by_serial = {}
+    for target in list_flash_targets():
+        if target.serial:
+            flash_by_serial.setdefault(target.serial, target)
+    ports_by_serial = {}
+    other_ports = []
     for p in list_ports.comports():
-        if p.hwid and DAPLINK_HWID_MARKER in p.hwid.upper():
-            return p.device
-    return None
+        serial_number = (p.serial_number or "").strip()
+        if p.vid == DAPLINK_USB_VID and serial_number:
+            ports_by_serial.setdefault(serial_number, p.device)
+        elif p.vid is not None or sys.platform == "win32":
+            # On Linux, skip the legacy /dev/ttyS* placeholders pyserial
+            # lists with no hardware behind them (dozens on some machines);
+            # one can still be typed into the Board box by hand.
+            other_ports.append(p.device)
+    boards = [
+        Board(serial, ports_by_serial.get(serial, ""), flash_by_serial.get(serial))
+        for serial in sorted(set(flash_by_serial) | set(ports_by_serial))
+    ]
+    return boards + [Board("", port) for port in sorted(other_ports)]
+
+
+def reset_board(serial_number, project_dir):
+    """Reset only the probe with this unique ID. Returns (ok, log text).
+
+    On Linux this goes straight to the probe over CMSIS-DAP HID (see
+    daplink_reset.py for why not OpenOCD 0.12.0: `adapter serial` crashes
+    it). Elsewhere it still shells out to OpenOCD."""
+    if sys.platform.startswith("linux"):
+        import daplink_reset
+
+        # Retry for a few seconds: right after a drag-and-drop flash the
+        # probe can briefly drop off USB while DAPLink remounts its drive.
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                dpidr = daplink_reset.reset_target(serial_number)
+            except (OSError, daplink_reset.DapError) as exc:
+                if time.monotonic() >= deadline:
+                    return False, f"SWD reset failed: {exc}"
+                time.sleep(0.5)
+                continue
+            return True, f"SWD reset sent (DPIDR 0x{dpidr:08x})."
+    # "reset run" already leaves the core running -- a trailing "resume" on
+    # top of that isn't a no-op, it errors ("not halted", "context restore
+    # failed, aborting resume") because resume expects a halted core.
+    # Confirmed on real hardware: with "resume" included, the target came
+    # up unresponsive (no UART output at all) after a flash.
+    try:
+        proc = subprocess.run(
+            ["openocd", "-f", "openocd/aducm3029.cfg",
+             "-c", f"adapter serial {serial_number}", "-c", "init",
+             "-c", "reset run", "-c", "shutdown"],
+            cwd=project_dir, capture_output=True, text=True,
+        )
+    except FileNotFoundError:
+        return False, "openocd not found on PATH."
+    return proc.returncode == 0, proc.stdout + proc.stderr
 
 
 # The two time-series firmwares stream per-sample data as fixed-size binary
@@ -203,13 +323,18 @@ class SerialReader(threading.Thread):
     frame (see parse_sample_frame) -- the two are mixed on the same wire for
     the time-series firmwares. The GUI thread drains the queue via Tk's
     .after() polling loop, since Tk isn't thread-safe to touch directly from
-    here."""
+    here. Every item is prefixed with `source` (the board's Connection key),
+    since several boards' readers share one queue."""
 
-    def __init__(self, ser, out_queue):
+    def __init__(self, ser, out_queue, source=""):
         super().__init__(daemon=True)
         self.ser = ser
         self.out_queue = out_queue
+        self.source = source
         self.stop_flag = threading.Event()
+
+    def _put(self, kind, payload):
+        self.out_queue.put((self.source, kind, payload))
 
     def run(self):
         buf = b""
@@ -252,7 +377,7 @@ class SerialReader(threading.Thread):
                         # surface it rather than silently dropping it.
                         leftover = buf[:sync_idx].decode(errors="replace")
                         if leftover:
-                            self.out_queue.put(("line", leftover))
+                            self._put("line", leftover)
                     frame = buf[sync_idx:sync_idx + SAMPLE_FRAME_LEN]
                     buf = buf[sync_idx + SAMPLE_FRAME_LEN:]
                     sample = parse_sample_frame(frame)
@@ -263,18 +388,56 @@ class SerialReader(threading.Thread):
                         # give them near-identical timestamps, making the
                         # time axis bursty instead of reflecting real
                         # arrival spacing.
-                        self.out_queue.put(("sample", sample + (time.time(),)))
+                        self._put("sample", sample + (time.time(),))
                     continue
                 if nl_idx != -1:
                     line, buf = buf[:nl_idx], buf[nl_idx + 1:]
-                    self.out_queue.put(
-                        ("line", line.decode(errors="replace").rstrip("\r"))
-                    )
+                    self._put("line", line.decode(errors="replace").rstrip("\r"))
                     continue
                 break
 
     def stop(self):
         self.stop_flag.set()
+
+
+class Connection:
+    """One open board: its serial link, reader thread, live-plot buffers,
+    plot lines and (while recording) CSV file. The GUI keeps one per
+    connected board, so two boards can stream side by side."""
+
+    def __init__(self, key, serial_number, port, ser, out_queue):
+        self.key = key
+        self.serial = serial_number
+        self.port = port
+        # Short name for the legend/log/file names: the port's basename
+        # (ttyACM0, COM3). The CSV's board column carries the full ID.
+        self.tag = Path(port).name or port
+        self.ser = ser
+        self.reader = SerialReader(ser, out_queue, key)
+        self.sweep_freq = []
+        self.sweep_mag = []
+        self.sweep_phase = []
+        self.ts_sample = deque(maxlen=TIME_SERIES_MAXLEN)
+        self.ts_time = deque(maxlen=TIME_SERIES_MAXLEN)
+        self.ts_mag = deque(maxlen=TIME_SERIES_MAXLEN)
+        self.ts_phase = deque(maxlen=TIME_SERIES_MAXLEN)
+        self.mag_line = None
+        self.phase_line = None
+        self.record_file = None
+        self.record_writer = None
+
+    def clear_data(self):
+        for buf in (self.sweep_freq, self.sweep_mag, self.sweep_phase,
+                    self.ts_sample, self.ts_time, self.ts_mag, self.ts_phase):
+            buf.clear()
+
+    def close(self):
+        self.reader.stop()
+        # Wait for the reader's blocked read() (timeout=0.2s) to notice the
+        # stop flag and return before closing the port out from under it --
+        # closing first raced the thread's next read call.
+        self.reader.join(timeout=1.0)
+        self.ser.close()
 
 
 class App(tk.Tk):
@@ -283,23 +446,17 @@ class App(tk.Tk):
         self.title("AD5940-BIOZ")
         self.geometry("1000x720")
 
-        self.ser = None
-        self.reader = None
+        # Open boards, keyed by Connection.key, in connection order. All of
+        # them share one queue (items are tagged with the key).
+        self.conns = {}
         self.line_queue = queue.Queue()
 
-        self.sweep_freq = []
-        self.sweep_mag = []
-        self.sweep_phase = []
-
-        self.ts_sample = deque(maxlen=TIME_SERIES_MAXLEN)
-        self.ts_time = deque(maxlen=TIME_SERIES_MAXLEN)
-        self.ts_mag = deque(maxlen=TIME_SERIES_MAXLEN)
-        self.ts_phase = deque(maxlen=TIME_SERIES_MAXLEN)
-        # Wall-clock time of the first sample in the current run -- set the
-        # moment ts_time goes from empty to non-empty (see _poll_queue), not
-        # when 'start' is sent, so the time axis reads 0 at the first real
-        # sample instead of including the variable AD5940 init/RTIA-cal
-        # latency before it as a misleading offset.
+        # Wall-clock time of the first sample in the current run, from any
+        # board -- set the moment the first sample arrives after a command
+        # (see _poll_queue), not when 'start' is sent, so the time axis
+        # reads 0 at the first real sample instead of including the
+        # variable AD5940 init/RTIA-cal latency before it as a misleading
+        # offset. Shared by all boards so their traces line up in time.
         self._ts_epoch = None
 
         # Sample frames don't carry frequency (it's fixed for the whole
@@ -307,13 +464,11 @@ class App(tk.Tk):
         # to reconstruct a readable log line for each incoming frame.
         self._active_freq = 0.0
 
-        # CSV recording, independent of the (bounded) live-plot buffers
-        # above -- writes straight to disk as each row arrives so a
-        # multi-hour run doesn't have to sit in Python memory waiting for an
-        # "Export" click. None/None while not recording; see
-        # _on_record_toggle.
-        self.record_file = None
-        self.record_writer = None
+        # CSV recording (Connection.record_*) is independent of the
+        # (bounded) live-plot buffers -- it writes straight to disk as each
+        # row arrives so a multi-hour run doesn't have to sit in Python
+        # memory waiting for an "Export" click; see _on_record_toggle.
+        self.recording = False
 
         # Which buffers/axis-scale _redraw() should use; switched
         # automatically the moment a line in the other format arrives (see
@@ -321,48 +476,43 @@ class App(tk.Tk):
         # controls which buttons are shown, not what's actually running.
         self.plot_mode = "sweep"
 
+        self._flashing = False
         self._build_widgets()
-        self._refresh_flash_targets()
+        self._refresh_boards()
         self._on_firmware_change()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll_queue)
 
     def _on_close(self):
         self._stop_recording()
+        for conn in self.conns.values():
+            conn.close()
         self.destroy()
 
     # ---- UI construction ----
     def _build_widgets(self):
-        top = ttk.Frame(self, padding=6)
-        top.pack(fill="x")
-
-        ttk.Label(top, text="Firmware:").pack(side="left")
-        self.firmware_var = tk.StringVar(value=FIRMWARE_DIRS[0])
-        firmware_combo = ttk.Combobox(
-            top, textvariable=self.firmware_var, values=FIRMWARE_DIRS,
-            state="readonly", width=22,
+        # One Board dropdown drives both the serial connection and flashing,
+        # so they always target the same probe (see list_boards).
+        board_row = ttk.Frame(self, padding=6)
+        board_row.pack(fill="x")
+        ttk.Label(board_row, text="Board:").pack(side="left")
+        self.board_var = tk.StringVar()
+        self.boards = {}
+        # Editable (not "readonly"): a typed port path/COM# that isn't in
+        # the list is still used as a plain serial port to connect to.
+        # postcommand re-scans right before the dropdown opens, so newly
+        # plugged-in boards show up without pressing Refresh.
+        self.board_combo = ttk.Combobox(
+            board_row, textvariable=self.board_var, width=80,
+            postcommand=self._refresh_boards,
         )
-        firmware_combo.pack(side="left", padx=(4, 12))
-        firmware_combo.bind("<<ComboboxSelected>>", self._on_firmware_change)
-
-        self.build_btn = ttk.Button(
-            top, text="Build && Flash", command=self._on_build_flash
+        self.board_combo.pack(side="left", padx=(4, 8))
+        self.refresh_boards_btn = ttk.Button(
+            board_row, text="Refresh", command=self._refresh_boards
         )
-        self.build_btn.pack(side="left", padx=(0, 20))
-
-        ttk.Label(top, text="Serial port:").pack(side="left")
-        self.port_var = tk.StringVar()
-        self.port_combo = ttk.Combobox(top, textvariable=self.port_var, width=16)
-        # Editable (not "readonly"): list_serial_ports() covers the normal
-        # case, but a manual path/COM# still works if a port doesn't
-        # enumerate for some reason. postcommand re-scans right before the
-        # dropdown opens, so newly plugged-in boards show up without a
-        # separate refresh button.
-        self.port_combo.configure(postcommand=self._refresh_ports)
-        self.port_combo.pack(side="left", padx=(4, 8))
-        self._refresh_ports()
+        self.refresh_boards_btn.pack(side="left", padx=(0, 8))
         self.connect_btn = ttk.Button(
-            top, text="Connect", command=self._on_connect_toggle
+            board_row, text="Connect", command=self._on_connect_toggle
         )
         self.connect_btn.pack(side="left")
 
@@ -371,25 +521,26 @@ class App(tk.Tk):
         # buffers, so it's the way to keep a run longer than
         # TIME_SERIES_MAXLEN actually holds.
         self.record_btn = ttk.Button(
-            top, text="Start Recording", command=self._on_record_toggle,
+            board_row, text="Start Recording", command=self._on_record_toggle,
             state="disabled",
         )
         self.record_btn.pack(side="left", padx=(12, 0))
 
-        flash_row = ttk.Frame(self, padding=(6, 0, 6, 6))
-        flash_row.pack(fill="x")
-        ttk.Label(flash_row, text="Flash target:").pack(side="left")
-        self.flash_target_var = tk.StringVar()
-        self.flash_targets = {}
-        self.flash_target_combo = ttk.Combobox(
-            flash_row, textvariable=self.flash_target_var, state="readonly",
-            width=64, postcommand=self._refresh_flash_targets,
+        firmware_row = ttk.Frame(self, padding=(6, 0, 6, 6))
+        firmware_row.pack(fill="x")
+        ttk.Label(firmware_row, text="Firmware:").pack(side="left")
+        self.firmware_var = tk.StringVar(value=TIME_SERIES_2WIRE_FIRMWARE)
+        firmware_combo = ttk.Combobox(
+            firmware_row, textvariable=self.firmware_var, values=FIRMWARE_DIRS,
+            state="readonly", width=22,
         )
-        self.flash_target_combo.pack(side="left", padx=(4, 8))
-        self.refresh_targets_btn = ttk.Button(
-            flash_row, text="Refresh targets", command=self._refresh_flash_targets
+        firmware_combo.pack(side="left", padx=(4, 12))
+        firmware_combo.bind("<<ComboboxSelected>>", self._on_firmware_change)
+
+        self.build_btn = ttk.Button(
+            firmware_row, text="Build && Flash", command=self._on_build_flash
         )
-        self.refresh_targets_btn.pack(side="left")
+        self.build_btn.pack(side="left", padx=(0, 20))
 
         controls = ttk.Frame(self, padding=(6, 0))
         controls.pack(fill="x")
@@ -407,7 +558,7 @@ class App(tk.Tk):
         # time-series-bioz's controls: only shown/enabled when that
         # firmware is selected (see _on_firmware_change) -- it doesn't
         # understand plain 'start' or 'zero', only 'start <Hz>'/'stop'.
-        self.freq_var = tk.StringVar(value="50000")
+        self.freq_var = tk.StringVar(value="15000")
         self.freq_entry = ttk.Entry(controls, textvariable=self.freq_var, width=10)
         # time-series-bioz-2wire only: sends "zero <Hz>" (not plain "zero",
         # which only the sweep firmwares understand) to capture the
@@ -457,8 +608,6 @@ class App(tk.Tk):
         self.ax_phase.set_xlabel("frequency (Hz)")
         self.ax_phase.set_xscale("log")
         fig.tight_layout()
-        self.mag_line, = self.ax_mag.plot([], [], "o-", markersize=3)
-        self.phase_line, = self.ax_phase.plot([], [], "o-", markersize=3, color="tab:orange")
         self.canvas = FigureCanvasTkAgg(fig, master=self)
         self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=6, pady=6)
         self.fig = fig
@@ -481,54 +630,93 @@ class App(tk.Tk):
         self.log.see("end")
 
     # ---- build & flash ----
-    def _refresh_flash_targets(self):
-        previous = self.flash_targets.get(self.flash_target_var.get())
+    def _refresh_boards(self):
+        current = self.board_var.get()
+        previous = self.boards.get(current)
         try:
-            targets = list_flash_targets()
+            boards = list_boards()
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             self._log(f"Could not enumerate DAPLink boards: {exc}")
-            targets = []
-        self.flash_targets = {target.label: target for target in targets}
-        self.flash_target_combo["values"] = list(self.flash_targets)
-        retained = next((t for t in targets if previous and t.serial == previous.serial), None)
-        if retained:
-            self.flash_target_var.set(retained.label)
-        elif previous is None and len(targets) == 1:
-            self.flash_target_var.set(targets[0].label)
-        else:
-            self.flash_target_var.set("")
+            boards = []
+        daplinks = [b for b in boards if b.serial]
+        self.boards = {}
+        all_label = None
+        if len(daplinks) > 1:
+            all_label = f"All DAPLink boards ({len(daplinks)})"
+            self.boards[all_label] = ALL_BOARDS
+        self.boards.update((board.label, board) for board in boards)
+        self.board_combo["values"] = list(self.boards)
+        if previous is ALL_BOARDS:
+            self.board_var.set(all_label or (daplinks[0].label if daplinks else ""))
+        elif previous is not None:
+            # Follow the same probe even if its port/drive changed.
+            retained = next((b for b in boards if b.key == previous.key), None)
+            self.board_var.set(retained.label if retained else "")
+        elif not current:
+            if len(daplinks) == 1:
+                self.board_var.set(daplinks[0].label)
+        # Otherwise it's a manually typed port path: leave it alone.
+
+    def _selected_boards(self):
+        """The Board choice as a list: every DAPLink board for "All", one
+        board, a plain Board for a typed port path, or [] for nothing."""
+        choice = self.boards.get(self.board_var.get())
+        if choice is ALL_BOARDS:
+            return [b for b in self.boards.values()
+                    if isinstance(b, Board) and b.serial]
+        if choice is not None:
+            return [choice]
+        typed = self.board_var.get().strip()
+        return [Board("", typed)] if typed else []
+
+    def _update_board_lock(self):
+        # Changing boards mid-connection or mid-flash would split the serial
+        # port and the flash target across two boards again.
+        locked = bool(self.conns) or self._flashing
+        self.board_combo.config(state="disabled" if locked else "normal")
+        self.refresh_boards_btn.config(state="disabled" if locked else "normal")
 
     def _on_build_flash(self):
-        selected = self.flash_targets.get(self.flash_target_var.get())
-        if selected is None:
-            self._log("Select a DAPLink board in Flash target first (use Refresh targets if needed).")
+        boards = self._selected_boards()
+        targets = [b.flash for b in boards if b.flash is not None]
+        if not targets:
+            self._log("Select a DAPLink board with a flash drive in Board first "
+                      "(press Refresh if it isn't listed).")
             return
-        # Capture Tk values on the UI thread; this job keeps its own target
+        for board in boards:
+            if board.serial and board.flash is None:
+                self._log(f"Skipping {board.label}: its flash drive isn't present.")
+        # Capture Tk values on the UI thread; this job keeps its own targets
         # even if other selections change while make is running.
         name = self.firmware_var.get()
+        self._flashing = True
         self.build_btn.config(state="disabled")
-        self.flash_target_combo.config(state="disabled")
-        self.refresh_targets_btn.config(state="disabled")
-        threading.Thread(target=self._build_flash_worker, args=(name, selected), daemon=True).start()
+        self._update_board_lock()
+        threading.Thread(
+            target=self._build_flash_worker, args=(name, targets), daemon=True
+        ).start()
 
     def _finish_build_flash(self):
+        self._flashing = False
         self.build_btn.config(state="normal")
-        self.flash_target_combo.config(state="readonly")
-        self.refresh_targets_btn.config(state="normal")
+        self._update_board_lock()
 
-    def _build_flash_worker(self, name, selected):
+    def _build_flash_worker(self, name, targets):
         try:
-            self._build_flash_worker_inner(name, selected)
+            self._build_flash_worker_inner(name, targets)
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             self._log(f"Build/flash failed: {exc}")
         finally:
             self.after(0, self._finish_build_flash)
 
-    def _build_flash_worker_inner(self, name, selected):
-        selected = resolve_flash_target(selected)
-        self._log(f"Flash target: {selected.label}")
+    def _build_flash_worker_inner(self, name, targets):
+        """Build once, then flash and reset each target in turn. A board
+        that fails doesn't stop the rest; any failure is raised at the end
+        so the caller reports it."""
+        # Re-resolve by unique ID before building: a board that's gone stops
+        # the job here rather than after a long make.
+        targets = [resolve_flash_target(t) for t in targets]
         project_dir = PROJECT_ROOT / name
-        target = name.replace("-", "_")
         self._log(f"=== make ({name}) ===")
         proc = subprocess.run(
             ["make"], cwd=project_dir, capture_output=True, text=True
@@ -537,98 +725,83 @@ class App(tk.Tk):
         if proc.returncode != 0:
             self._log("Build failed, not flashing.")
             return
-
-        selected = resolve_flash_target(selected)
-        if not selected.mount and sys.platform != "win32":
-            self._log(f"Mounting {selected.device} ...")
-            r = subprocess.run(
-                ["udisksctl", "mount", "-b", selected.device],
-                capture_output=True, text=True, check=True,
+        bin_path = project_dir / f"{name.replace('-', '_')}.bin"
+        failed = []
+        for selected in targets:
+            self._log(f"Flash target: {selected.label}")
+            try:
+                ok = flash_board(self._log, project_dir, bin_path, selected)
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                self._log(f"Flashing {selected.label} failed: {exc}")
+                ok = False
+            if not ok:
+                failed.append(selected.device)
+        if failed:
+            raise ValueError(
+                f"{len(failed)} of {len(targets)} board(s) not flashed and reset: "
+                + ", ".join(failed)
             )
-            self._log(r.stdout + r.stderr)
-            selected = resolve_flash_target(selected)
-        mount = selected.mount
-        if not mount:
-            raise ValueError("Could not determine the selected board's DAPLink mount point.")
-        # Confirm the mounted filesystem belongs to the chosen probe before
-        # writing, including when USB device paths changed during the build.
-        if read_daplink_serial(mount) != selected.serial:
-            raise ValueError("Mounted DAPLink unique ID does not match the selected board.")
-
-        bin_path = project_dir / f"{target}.bin"
-        dest_path = Path(mount) / bin_path.name
-        self._log(f"Copying {bin_path.name} to {mount} ...")
-        # Write + explicit fsync instead of shelling out to cp/sync (the
-        # latter doesn't exist on Windows) -- a plain copy can return before
-        # the data actually leaves the OS cache over USB, in which case
-        # DAPLink never sees a complete file and silently keeps running
-        # whatever was flashed before. fsync forces it out for real, on
-        # both platforms.
-        with open(bin_path, "rb") as fsrc, open(dest_path, "wb") as fdst:
-            fdst.write(fsrc.read())
-            fdst.flush()
-            os.fsync(fdst.fileno())
-
-        self._log("Resetting target via OpenOCD ...")
-        try:
-            # "reset run" already leaves the core running -- a trailing
-            # "resume" on top of that isn't a no-op, it errors ("not
-            # halted", "context restore failed, aborting resume") because
-            # resume expects a halted core. Confirmed on real hardware: with
-            # "resume" included, the target came up unresponsive (no UART
-            # output at all) after a flash; dropping it fixed that.
-            proc = subprocess.run(
-                ["openocd", "-f", "openocd/aducm3029.cfg",
-                 "-c", f"adapter serial {selected.serial}", "-c", "init",
-                 "-c", "reset run", "-c", "shutdown"],
-                cwd=project_dir, capture_output=True, text=True,
-            )
-            self._log(proc.stdout + proc.stderr)
-            if proc.returncode != 0:
-                self._log("Firmware copied, but reset failed. Press reset on the selected board.")
-                return
-        except FileNotFoundError:
-            self._log(
-                "openocd not found on PATH -- flash was written, but the "
-                "target wasn't reset via SWD. It may still auto-reset on "
-                "its own (DAPLink briefly unmounts/remounts on a real "
-                "flash); power-cycle or press the board's reset button if "
-                "it doesn't come up running the new image."
-            )
-        self._log(f"=== Flash complete: {selected.label} ===")
-
-    # ---- serial port dropdown ----
-    def _refresh_ports(self):
-        ports = list_serial_ports()
-        self.port_combo["values"] = ports
-        if not self.port_var.get() and ports:
-            self.port_var.set(find_daplink_serial_port() or ports[0])
+        if len(targets) > 1:
+            self._log(f"=== All {len(targets)} boards flashed ===")
 
     # ---- serial connect/disconnect ----
     def _on_connect_toggle(self):
-        if self.ser is None:
-            try:
-                self.ser = serial.Serial(self.port_var.get(), 230400, timeout=0.2)
-            except serial.SerialException as e:
-                self._log(f"Could not open {self.port_var.get()}: {e}")
+        if not self.conns:
+            boards = self._selected_boards()
+            if not boards:
+                self._log("Select a board (or type a port path) in Board first.")
                 return
-            self.reader = SerialReader(self.ser, self.line_queue)
-            self.reader.start()
+            for board in boards:
+                if not board.port:
+                    self._log(f"Skipping {board.label}: it has no serial port "
+                              "(press Refresh).")
+                    continue
+                try:
+                    ser = serial.Serial(board.port, 230400, timeout=0.2)
+                except serial.SerialException as e:
+                    self._log(f"Could not open {board.port}: {e}")
+                    continue
+                conn = Connection(board.key, board.serial, board.port, ser, self.line_queue)
+                self.conns[conn.key] = conn
+                conn.reader.start()
+            if not self.conns:
+                return
+            self._make_plot_lines()
             self.connect_btn.config(text="Disconnect")
-            self.status_var.set(f"Connected to {self.port_var.get()}.")
+            self.status_var.set(
+                "Connected to " + ", ".join(c.port for c in self.conns.values()) + "."
+            )
         else:
-            self.reader.stop()
-            # Wait for the reader's blocked read() (timeout=0.2s) to notice
-            # the stop flag and return before closing the port out from
-            # under it -- closing first raced the thread's next read call.
-            self.reader.join(timeout=1.0)
-            self.ser.close()
-            self.ser = None
-            self.reader = None
+            self._stop_recording()
+            for conn in self.conns.values():
+                conn.close()
+            self.conns = {}
+            self._make_plot_lines()
             self.connect_btn.config(text="Connect")
             self.status_var.set("Not connected.")
-            self._stop_recording()
+        self._update_board_lock()
         self._update_control_states()
+
+    def _make_plot_lines(self):
+        """One |Z| line and one phase line per connected board, the same
+        color on both plots; a legend only once there's more than one."""
+        for ax in (self.ax_mag, self.ax_phase):
+            for line in list(ax.lines):
+                line.remove()
+            if ax.get_legend() is not None:
+                ax.get_legend().remove()
+        conns = list(self.conns.values())
+        for i, conn in enumerate(conns):
+            mag_color = f"C{i}"
+            # Keep the old single-board look (blue |Z|, orange phase).
+            phase_color = "tab:orange" if len(conns) == 1 else mag_color
+            conn.mag_line, = self.ax_mag.plot(
+                [], [], "o-", markersize=3, color=mag_color, label=conn.tag)
+            conn.phase_line, = self.ax_phase.plot(
+                [], [], "o-", markersize=3, color=phase_color, label=conn.tag)
+        if len(conns) > 1:
+            self.ax_mag.legend(loc="upper right", fontsize=8)
+        self._redraw()
 
     # ---- firmware selection changes which controls are usable ----
     def _on_firmware_change(self, _event=None):
@@ -661,7 +834,7 @@ class App(tk.Tk):
         self._update_control_states()
 
     def _update_control_states(self):
-        connected = self.ser is not None
+        connected = bool(self.conns)
         fw = self.firmware_var.get()
         is_time_series = fw in TIME_SERIES_FIRMWARES
         is_time_series_2wire = fw == TIME_SERIES_2WIRE_FIRMWARE
@@ -675,13 +848,15 @@ class App(tk.Tk):
 
     # ---- CSV recording (independent of the bounded live-plot buffers --
     # see TIME_SERIES_MAXLEN) ----
+    # "board" is the DAPLink unique ID (or the port path for a non-DAPLink
+    # port). It's last so readers that pick columns by name are unaffected.
     RECORD_HEADER = [
         "kind", "sample_num", "freq_hz", "time_s",
-        "real_ohm", "imag_ohm", "mag_ohm", "phase_deg", "calibrated",
+        "real_ohm", "imag_ohm", "mag_ohm", "phase_deg", "calibrated", "board",
     ]
 
     def _on_record_toggle(self):
-        if self.record_writer is not None:
+        if self.recording:
             self._stop_recording()
             return
         path = filedialog.asksaveasfilename(
@@ -691,23 +866,42 @@ class App(tk.Tk):
         )
         if not path:
             return
+        conns = list(self.conns.values())
+        # One file per board, so each file stays a single run (what
+        # frequency_analyzer.py expects): name.csv -> name-ttyACM0.csv, ...
+        paths = [Path(path)] if len(conns) == 1 else [
+            Path(path).with_name(f"{Path(path).stem}-{c.tag}{Path(path).suffix}")
+            for c in conns
+        ]
+        opened = []
         try:
-            self.record_file = open(path, "w", newline="")
+            for conn, out_path in zip(conns, paths):
+                conn.record_file = open(out_path, "w", newline="")
+                opened.append(conn)
         except OSError as e:
-            self._log(f"Could not open {path} for recording: {e}")
+            self._log(f"Could not open {out_path} for recording: {e}")
+            for conn in opened:
+                conn.record_file.close()
+                conn.record_file = None
             return
-        self.record_writer = csv.writer(self.record_file)
-        self.record_writer.writerow(self.RECORD_HEADER)
+        for conn, out_path in zip(conns, paths):
+            conn.record_writer = csv.writer(conn.record_file)
+            conn.record_writer.writerow(self.RECORD_HEADER)
+            self._log(f"Recording {conn.tag} to {out_path}")
+        self.recording = True
         self.record_btn.config(text="Stop Recording")
-        self._log(f"Recording to {path}")
 
     def _stop_recording(self):
-        if self.record_file is not None:
-            self.record_file.close()
-            self._log("Recording stopped.")
-        self.record_file = None
-        self.record_writer = None
+        was_recording = self.recording
+        for conn in self.conns.values():
+            if conn.record_file is not None:
+                conn.record_file.close()
+            conn.record_file = None
+            conn.record_writer = None
+        self.recording = False
         self.record_btn.config(text="Start Recording")
+        if was_recording:
+            self._log("Recording stopped.")
 
     def _on_zero_continuous(self):
         try:
@@ -728,30 +922,35 @@ class App(tk.Tk):
         self._send(f"start {freq:.0f}")
 
     def _send(self, command):
-        if self.ser is None:
+        if not self.conns:
             return
         # A fresh command means fresh data -- old points would otherwise
         # stay mixed in with the new ones on the plot.
-        self.sweep_freq.clear()
-        self.sweep_mag.clear()
-        self.sweep_phase.clear()
-        self.ts_sample.clear()
-        self.ts_time.clear()
-        self.ts_mag.clear()
-        self.ts_phase.clear()
+        for conn in self.conns.values():
+            conn.clear_data()
         self._ts_epoch = None
         self._redraw()
-        self.ser.write((command + "\r\n").encode())
-        self.status_var.set(f"Sent '{command}'...")
+        for conn in self.conns.values():
+            try:
+                conn.ser.write((command + "\r\n").encode())
+            except serial.SerialException as e:
+                self._log(f"Could not send '{command}' to {conn.port}: {e}")
+        boards = "" if len(self.conns) == 1 else f" to {len(self.conns)} boards"
+        self.status_var.set(f"Sent '{command}'{boards}...")
 
     # ---- queue draining / plotting ----
     def _poll_queue(self):
         redraw_needed = False
+        multi = len(self.conns) > 1
         while True:
             try:
-                kind, payload = self.line_queue.get_nowait()
+                key, kind, payload = self.line_queue.get_nowait()
             except queue.Empty:
                 break
+            conn = self.conns.get(key)
+            if conn is None:
+                continue  # arrived after that board was disconnected
+            prefix = f"[{conn.tag}] " if multi else ""
 
             if kind == "sample":
                 sample_num, real, imag, apply_baseline, recv_time = payload
@@ -759,7 +958,7 @@ class App(tk.Tk):
                 phase = math.degrees(math.atan2(imag, real))
                 suffix = "" if apply_baseline else " (uncalibrated -- run 'zero' first)"
                 self._log(
-                    f"sample={sample_num} freq={self._active_freq:.1f}Hz "
+                    f"{prefix}sample={sample_num} freq={self._active_freq:.1f}Hz "
                     f"Z=({real:.2f},{imag:.2f})ohm |Z|={mag:.2f}ohm "
                     f"phase={phase:.2f}deg{suffix}"
                 )
@@ -769,21 +968,21 @@ class App(tk.Tk):
                 if self._ts_epoch is None:
                     self._ts_epoch = recv_time
                 ts_sec = recv_time - self._ts_epoch
-                self.ts_sample.append(sample_num)
-                self.ts_time.append(ts_sec)
-                self.ts_mag.append(mag)
-                self.ts_phase.append(phase)
-                if self.record_writer is not None:
-                    self.record_writer.writerow([
+                conn.ts_sample.append(sample_num)
+                conn.ts_time.append(ts_sec)
+                conn.ts_mag.append(mag)
+                conn.ts_phase.append(phase)
+                if conn.record_writer is not None:
+                    conn.record_writer.writerow([
                         "sample", sample_num, self._active_freq, f"{ts_sec:.6f}",
-                        real, imag, mag, phase, int(apply_baseline),
+                        real, imag, mag, phase, int(apply_baseline), conn.key,
                     ])
-                    self.record_file.flush()
+                    conn.record_file.flush()
                 redraw_needed = True
                 continue
 
             line = payload
-            self._log(line)
+            self._log(prefix + line)
 
             m = DATA_LINE_RE.search(line)
             if m:
@@ -791,19 +990,19 @@ class App(tk.Tk):
                 if self.plot_mode != "sweep":
                     self.plot_mode = "sweep"
                     self._configure_axes()
-                self.sweep_freq.append(freq)
-                self.sweep_mag.append(mag)
-                self.sweep_phase.append(phase)
-                if self.record_writer is not None:
-                    self.record_writer.writerow([
-                        "sweep", "", freq, "", _real, _imag, mag, phase, "",
+                conn.sweep_freq.append(freq)
+                conn.sweep_mag.append(mag)
+                conn.sweep_phase.append(phase)
+                if conn.record_writer is not None:
+                    conn.record_writer.writerow([
+                        "sweep", "", freq, "", _real, _imag, mag, phase, "", conn.key,
                     ])
-                    self.record_file.flush()
+                    conn.record_file.flush()
                 redraw_needed = True
             elif "BIOZ Stop Now" in line:
-                self.status_var.set("Sweep complete.")
+                self.status_var.set(f"{prefix}Sweep complete.")
             elif "Zero calibration captured" in line:
-                self.status_var.set("Zero calibration captured.")
+                self.status_var.set(f"{prefix}Zero calibration captured.")
         if redraw_needed:
             self._redraw()
         self.after(100, self._poll_queue)
@@ -827,9 +1026,9 @@ class App(tk.Tk):
             self.ax_phase.set_xscale("log")
             self.ax_phase.set_xlabel("frequency (Hz)")
 
-    def _windowed_timeseries(self):
+    def _windowed_timeseries(self, conn):
         """Returns (time, mag, phase) trimmed to the last ts_window_var
-        seconds of self.ts_time, out of whatever TIME_SERIES_MAXLEN has
+        seconds of conn.ts_time, out of whatever TIME_SERIES_MAXLEN has
         actually buffered. Feeding only this slice into the plot (rather
         than the full buffer with set_xlim() applied after) means a small
         window stays cheap to redraw even once the buffer's full, since
@@ -838,9 +1037,9 @@ class App(tk.Tk):
         value goes through a transient empty/partial state on every
         keystroke via the StringVar trace, so this has to tolerate that
         rather than erroring."""
-        times = list(self.ts_time)
-        mags = list(self.ts_mag)
-        phases = list(self.ts_phase)
+        times = list(conn.ts_time)
+        mags = list(conn.ts_mag)
+        phases = list(conn.ts_phase)
         try:
             window = float(self.ts_window_var.get())
         except ValueError:
@@ -851,12 +1050,15 @@ class App(tk.Tk):
         return times, mags, phases
 
     def _redraw(self):
-        if self.plot_mode == "timeseries":
-            x, mag, phase = self._windowed_timeseries()
-        else:
-            x, mag, phase = self.sweep_freq, self.sweep_mag, self.sweep_phase
-        self.mag_line.set_data(x, mag)
-        self.phase_line.set_data(x, phase)
+        for conn in self.conns.values():
+            if conn.mag_line is None:
+                continue
+            if self.plot_mode == "timeseries":
+                x, mag, phase = self._windowed_timeseries(conn)
+            else:
+                x, mag, phase = conn.sweep_freq, conn.sweep_mag, conn.sweep_phase
+            conn.mag_line.set_data(x, mag)
+            conn.phase_line.set_data(x, phase)
         for ax in (self.ax_mag, self.ax_phase):
             ax.relim()
             ax.autoscale_view()
